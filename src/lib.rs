@@ -110,6 +110,7 @@ use bevy::{
     render::{
         render_asset::RenderAssets,
         render_graph::{Node, NodeRunError, RenderGraphContext, RenderGraphExt, RenderLabel},
+        render_resource::TextureUsages,
         renderer::{RenderContext, RenderDevice, RenderQueue},
         texture::GpuImage,
         view::ExtractedWindows,
@@ -128,8 +129,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 use wgpu::{
-    CommandEncoder, LoadOp, Operations, RenderPass, RenderPassColorAttachment,
-    RenderPassDescriptor, StoreOp, TextureFormat,
+    CommandEncoder, Extent3d, LoadOp, Operations, RenderPass, RenderPassColorAttachment,
+    RenderPassDescriptor, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureViewDescriptor,
 };
 
 /// The ImGui context resource.
@@ -310,36 +312,134 @@ unsafe impl Sync for OwnedDrawDataWrap {}
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
 pub struct ImguiNodeLabel;
 
+// =============================================================================
+// Intermediate Texture for Screenshot Support
+// =============================================================================
+
+/// Resource holding the intermediate texture that ImGui renders to.
+/// This texture has COPY_SRC usage, allowing screenshots to be taken.
+#[derive(Resource)]
+pub struct ImguiIntermediateTexture {
+    /// The intermediate texture (wgpu type)
+    pub texture: wgpu::Texture,
+    /// View for rendering to the texture (wgpu type)
+    pub view: wgpu::TextureView,
+    /// Current size
+    pub size: Extent3d,
+    /// Current format
+    pub format: TextureFormat,
+}
+
+impl ImguiIntermediateTexture {
+    fn new(device: &RenderDevice, width: u32, height: u32, format: TextureFormat) -> Self {
+        let size = Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        };
+
+        let wgpu_device = device.wgpu_device();
+        let texture = wgpu_device.create_texture(&TextureDescriptor {
+            label: Some("imgui-intermediate-texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST,
+            view_formats: &[format],
+        });
+
+        let view = texture.create_view(&TextureViewDescriptor::default());
+
+        Self {
+            texture,
+            view,
+            size,
+            format,
+        }
+    }
+
+    fn resize_if_needed(
+        &mut self,
+        device: &RenderDevice,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) {
+        let width = width.max(1);
+        let height = height.max(1);
+
+        if self.size.width != width || self.size.height != height || self.format != format {
+            *self = Self::new(device, width, height, format);
+        }
+    }
+}
+
+// =============================================================================
+// ImGui Render Node - Renders to Intermediate Texture
+// =============================================================================
+
 struct ImguiNode;
 
 impl ImguiNode {
-    fn create_render_pass<'a>(
+    /// Create a render pass targeting the swap chain (for display).
+    fn create_swap_chain_render_pass<'a>(
         command_encoder: &'a mut CommandEncoder,
         world: &'a World,
     ) -> Result<RenderPass<'a>, ()> {
-        let extracted_windows = &world.get_resource::<ExtractedWindows>().unwrap();
+        let extracted_windows = world.get_resource::<ExtractedWindows>().unwrap();
         let Some(primary) = extracted_windows.primary else {
-            return Err(()); // No primary window
+            return Err(());
         };
         let Some(extracted_window) = extracted_windows.windows.get(&primary) else {
-            return Err(()); // No primary window
+            return Err(());
         };
-        let swap_chain_texture_view = if let Some(swap_chain_texture_view) =
-            extracted_window.swap_chain_texture_view.as_ref()
-        {
-            swap_chain_texture_view
-        } else {
-            return Err(()); // No swapchain texture
+        let Some(swap_chain_texture_view) = extracted_window.swap_chain_texture_view.as_ref()
+        else {
+            return Err(());
         };
 
         Ok(command_encoder.begin_render_pass(&RenderPassDescriptor {
-            label: None,
+            label: Some("imgui-swap-chain-render-pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view: swap_chain_texture_view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: Operations {
-                    load: LoadOp::Load,
+                    load: LoadOp::Load, // Load the existing scene content
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        }))
+    }
+
+    /// Create a render pass targeting the intermediate texture (for screenshots).
+    fn create_intermediate_render_pass<'a>(
+        command_encoder: &'a mut CommandEncoder,
+        world: &'a World,
+    ) -> Result<RenderPass<'a>, ()> {
+        let intermediate = world.get_resource::<ImguiIntermediateTexture>().ok_or(())?;
+
+        Ok(command_encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("imgui-intermediate-render-pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &intermediate.view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: Operations {
+                    // Clear to a dark background color since we can't copy the scene
+                    // The screenshot will show ImGui on this background
+                    load: LoadOp::Clear(wgpu::Color {
+                        r: 0.15,
+                        g: 0.15,
+                        b: 0.15,
+                        a: 1.0,
+                    }),
                     store: StoreOp::Store,
                 },
             })],
@@ -362,13 +462,26 @@ impl Node for ImguiNode {
         let command_encoder = render_context.command_encoder();
         let wgpu_device = render_device.wgpu_device();
         let mut renderer = imgui_render_context.renderer.write().unwrap();
-        if let Ok(mut rpass) = ImguiNode::create_render_pass(command_encoder, world) {
+
+        // First, render ImGui to the swap chain (for display)
+        if let Ok(mut rpass) = ImguiNode::create_swap_chain_render_pass(command_encoder, world) {
             if let Some(draw_data) = imgui_render_context.draw.0.draw_data() {
                 renderer
                     .render(draw_data, queue, wgpu_device, &mut rpass)
                     .unwrap();
             }
         }
+
+        // Then, render ImGui again to the intermediate texture (for screenshots)
+        // This is a duplicate render but ensures we have a copyable texture with ImGui content
+        if let Ok(mut rpass) = ImguiNode::create_intermediate_render_pass(command_encoder, world) {
+            if let Some(draw_data) = imgui_render_context.draw.0.draw_data() {
+                renderer
+                    .render(draw_data, queue, wgpu_device, &mut rpass)
+                    .unwrap();
+            }
+        }
+
         Ok(())
     }
 }
@@ -378,6 +491,10 @@ impl FromWorld for ImguiNode {
         ImguiNode {}
     }
 }
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
 
 // Adds an Image's render resources to the renderer
 fn add_image_to_renderer(
@@ -642,26 +759,28 @@ impl Plugin for ImguiPlugin {
                 &queue,
             );
 
+            // Create initial intermediate texture (will be resized as needed)
+            let intermediate_texture =
+                ImguiIntermediateTexture::new(&device, 1, 1, TextureFormat::Bgra8UnormSrgb);
+
+            // Add render graph nodes for 2D
             render_app.add_render_graph_node::<ImguiNode>(Core2d, ImguiNodeLabel);
 
             render_app.add_render_graph_edges(Core2d, (Node2d::EndMainPass, ImguiNodeLabel));
-
             render_app.add_render_graph_edges(
                 Core2d,
                 (Node2d::EndMainPassPostProcessing, ImguiNodeLabel),
             );
-
             render_app.add_render_graph_edges(Core2d, (Node2d::Upscaling, ImguiNodeLabel));
 
+            // Add render graph nodes for 3D
             render_app.add_render_graph_node::<ImguiNode>(Core3d, ImguiNodeLabel);
 
             render_app.add_render_graph_edges(Core3d, (Node3d::EndMainPass, ImguiNodeLabel));
-
             render_app.add_render_graph_edges(
                 Core3d,
                 (Node3d::EndMainPassPostProcessing, ImguiNodeLabel),
             );
-
             render_app.add_render_graph_edges(Core3d, (Node3d::Upscaling, ImguiNodeLabel));
 
             render_app.insert_resource(ImguiRenderContext {
@@ -671,12 +790,17 @@ impl Plugin for ImguiPlugin {
                 textures_to_remove: Vec::new(),
             });
 
+            render_app.insert_resource(intermediate_texture);
+
             render_app.world_mut().insert_non_send_resource(NonSendHack);
 
             render_app.add_systems(ExtractSchedule, imgui_extract_frame_system);
             render_app.add_systems(
                 Render,
-                imgui_update_textures_system.in_set(RenderSystems::Prepare),
+                (
+                    imgui_update_textures_system.in_set(RenderSystems::Prepare),
+                    imgui_resize_intermediate_texture_system.in_set(RenderSystems::Prepare),
+                ),
             );
         } else {
             return;
@@ -687,6 +811,30 @@ impl Plugin for ImguiPlugin {
         app.add_systems(PreUpdate, imgui_new_frame_system);
         app.add_systems(Last, imgui_end_frame_system);
     }
+}
+
+/// System to resize the intermediate texture when the window size changes.
+fn imgui_resize_intermediate_texture_system(
+    windows: Res<ExtractedWindows>,
+    render_device: Res<RenderDevice>,
+    mut intermediate: ResMut<ImguiIntermediateTexture>,
+) {
+    let Some(primary) = windows.primary else {
+        return;
+    };
+    let Some(window) = windows.windows.get(&primary) else {
+        return;
+    };
+    let Some(format) = window.swap_chain_texture_format else {
+        return;
+    };
+
+    intermediate.resize_if_needed(
+        &render_device,
+        window.physical_width,
+        window.physical_height,
+        format,
+    );
 }
 
 fn imgui_new_frame_system(
